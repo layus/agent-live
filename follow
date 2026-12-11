@@ -1,0 +1,8 @@
+#!/bin/sh
+# Stream everything the agent's Bash commands print, live and unfiltered.
+#   follow          # from now on
+#   follow -n 200   # also show the last 200 lines
+LIVE="${AGENT_LIVE_DIR:-$HOME/.local/state/agent-live}"
+mkdir -p "$LIVE"; touch "$LIVE/all.log"
+n=0; [ "${1:-}" = "-n" ] && n="${2:-0}"
+exec tail -n "$n" -F "$LIVE/all.log"

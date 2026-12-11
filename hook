@@ -1,0 +1,346 @@
+#!/usr/bin/env python3
+"""agent-live PreToolUse hook for Claude Code (Bash tool).
+
+Streams the full, unfiltered output of every Bash command to
+$AGENT_LIVE_DIR/<id>.log and $AGENT_LIVE_DIR/all.log while the agent keeps
+seeing exactly what it saw before (RTK-filtered, tail-ed, grep-ed...).
+
+1. Runs `rtk hook claude` and keeps its rewrite.
+2. Pipelines ending in filters (`cmd | tail -20`) get `tee` inserted before the
+   first filter, so the log has what the filter dropped; the filtered result
+   goes to the agent only (not duplicated in the log).
+3. `rtk` becomes a shell function that puts shims/ first on PATH, so the raw
+   output of programs RTK runs is logged before RTK filters it. If no shim
+   fired, RTK's own output is logged instead, so nothing is lost.
+4. Commands that only re-read Claude's background-task output are not logged.
+
+Kill switch: touch $AGENT_LIVE_DIR/disabled
+"""
+import json, os, re, secrets, shlex, subprocess, sys, time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+SHIMS = os.path.join(HERE, "shims")
+LIVE = os.environ.get("AGENT_LIVE_DIR", os.path.expanduser("~/.local/state/agent-live"))
+
+FILTERS = {"tail", "head", "grep", "egrep", "fgrep", "rg", "sed", "awk", "gawk",
+           "wc", "sort", "uniq", "cut", "less", "more", "tr", "column", "jq", "nl"}
+KEYWORDS = {"if", "then", "else", "elif", "fi", "while", "until", "do", "done",
+            "for", "select", "case", "esac", "function", "!", "time", "coproc",
+            "exec", "{", "}", "[[", "]]"}
+RTK_WRAPPERS = {"test", "err", "summary", "run", "bypass", "smart", "npx", "bunx"}
+TASK_OUTPUT = re.compile(r"/tmp/claude-[^ ]*/tasks/[^ /]+\.output")
+ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def q(s):
+    return shlex.quote(s)
+
+
+# ---------------------------------------------------------------- scanning
+HEREDOC = re.compile(r"""<<(-?)[ \t]*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\2""")
+
+
+def scan(cmd, i=0, nested=False):
+    """Find top-level pipes, list separators, stdout-to-file redirections and
+    $(...) substitutions. Heredoc bodies are skipped. With nested=True, scan
+    from i until the `)` closing a $( and return its position as "end".
+    None if unsure."""
+    pipes, seps, redirs, subs, heredocs = [], [], [], [], []
+    n, depth, ws = len(cmd), 0, True          # ws: at the start of a word
+
+    def substitution(j):                      # cmd[j:j+2] == "$(" -> end index
+        r = scan(cmd, j + 2, nested=True)
+        if r is None: return None
+        if depth == 0 and not nested: subs.append((j + 2, r["end"]))
+        return r["end"]
+
+    while i < n:
+        c = cmd[i]
+        if c == "\\":
+            i += 2; ws = False; continue
+        if c == "'":
+            j = cmd.find("'", i + 1)
+            if j < 0: return None
+            i = j + 1; ws = False; continue
+        if c == '"':
+            j = i + 1
+            while j < n and cmd[j] != '"':
+                if cmd[j] == "\\": j += 2; continue
+                if cmd.startswith("$(", j) and not cmd.startswith("$((", j):
+                    e = substitution(j)
+                    if e is None: return None
+                    j = e + 1; continue
+                if cmd[j] == "`": return None
+                j += 1
+            if j >= n: return None
+            i = j + 1; ws = False; continue
+        if c == "`":
+            j = cmd.find("`", i + 1)
+            if j < 0: return None
+            i = j + 1; ws = False; continue
+        if cmd.startswith("<<<", i):
+            i += 3; ws = True; continue
+        if cmd.startswith("<<", i):
+            m = HEREDOC.match(cmd, i)
+            if not m: return None
+            heredocs.append((m.group(3), m.group(1) == "-"))
+            i = m.end(); ws = False; continue
+        if c == "\n" and heredocs:
+            j = i + 1
+            for word, strip_tabs in heredocs:     # skip each body in turn
+                while True:
+                    k = cmd.find("\n", j)
+                    line = cmd[j:k if k >= 0 else n]
+                    if (line.lstrip("\t") if strip_tabs else line) == word:
+                        j = k + 1 if k >= 0 else n; break
+                    if k < 0: return None
+                    j = k + 1
+            heredocs = []
+            if depth == 0: seps.append((i, j - i))   # newline + bodies = one separator
+            i = j; ws = True; continue
+        if c == "#" and ws:                       # comment: up to end of line
+            k = cmd.find("\n", i)
+            i = n if k < 0 else k; continue
+        if cmd.startswith("$(", i) and not cmd.startswith("$((", i):
+            e = substitution(i)
+            if e is None: return None
+            i = e + 1; ws = False; continue
+        if c == "(":
+            depth += 1; i += 1; ws = True; continue
+        if c == ")":
+            if depth == 0:
+                if nested and not heredocs:
+                    return {"end": i}
+                return None
+            depth -= 1; i += 1; ws = False; continue
+        if c in "{}" and ws and (i + 1 == n or cmd[i + 1] in " \t\n;"):
+            depth += 1 if c == "{" else -1
+            if depth < 0: return None
+            i += 1; ws = True; continue
+        if depth == 0:
+            if cmd.startswith("||", i): seps.append((i, 2)); i += 2; ws = True; continue
+            if cmd.startswith("|&", i): pipes.append((i, 2)); i += 2; ws = True; continue
+            if c == "|": pipes.append((i, 1)); i += 1; ws = True; continue
+            if cmd.startswith("&&", i): seps.append((i, 2)); i += 2; ws = True; continue
+            if c == "&":
+                prev = cmd[i - 1] if i else ""
+                nxt = cmd[i + 1] if i + 1 < n else ""
+                if prev in "<>" or nxt == ">":     # 2>&1, &>file
+                    i += 1; ws = False; continue
+                seps.append((i, 1)); i += 1; ws = True; continue
+            if c in ";\n": seps.append((i, 1)); i += 1; ws = True; continue
+            if c == ">":
+                r = parse_redir(cmd, i)
+                if r:
+                    redirs.append(r); i = r[1]; ws = True; continue
+        ws = c in " \t\n;|&("
+        i += 1
+    if nested or depth != 0 or heredocs: return None
+    if "[[" in cmd: redirs = []                         # `>` may be a comparison
+    return {"pipes": pipes, "seps": seps, "redirs": redirs, "subs": subs, "end": n}
+
+
+def parse_redir(cmd, i):
+    """At cmd[i] == '>': parse `>F`, `>>F`, `>|F`, `1>F`, `&>F`, `&>>F`.
+    Returns (start, end, append, both, fname) or None (dup, procsub, fd 2...)."""
+    n = len(cmd)
+    start, both = i, False
+    prev = cmd[i - 1] if i else " "
+    if prev == "&":
+        start, both = i - 1, True
+    elif prev == "1" and (i < 2 or cmd[i - 2] in " \t;&|"):
+        start = i - 1
+    elif prev not in " \t;&|(":                         # 2>, x>, ...
+        return None
+    j = i + 1
+    append = j < n and cmd[j] == ">"
+    if append or (j < n and cmd[j] == "|"): j += 1
+    while j < n and cmd[j] in " \t": j += 1
+    if j >= n or cmd[j] in "&(<>|;\n": return None      # >&2, >(...), ...
+    k = j
+    if cmd[j] in "'\"":
+        k = cmd.find(cmd[j], j + 1)
+        if k < 0: return None
+        k += 1
+    else:
+        while k < n and cmd[k] not in " \t\n;&|<>()": k += 1
+    fname = cmd[j:k]
+    if "$(" in fname or "`" in fname or not fname: return None
+    return (start, k, append, both, fname)
+
+
+def rewrite_redirs(cmd):
+    """`cmd > F` -> `cmd > >(tee -p >(__al_sink) > F)`: F gets the same bytes,
+    the live log gets a copy (capped, NUL-free)."""
+    found = scan(cmd)
+    if not found: return cmd
+    for start, end, append, both, fname in sorted(found["redirs"], reverse=True):
+        rep = f"> >(__al_to {'-a ' if append else ''}{fname})"
+        if both: rep += " 2>&1"
+        cmd = cmd[:start] + rep + cmd[end:]
+    return cmd
+
+
+def first_words(stage):
+    try:
+        words = shlex.split(stage)
+    except ValueError:
+        return []
+    while words and ASSIGN.match(words[0]):
+        words.pop(0)
+    return words
+
+
+def is_filter(stage):
+    w = first_words(stage)
+    if not w: return False
+    if os.path.basename(w[0]) == "rtk" and len(w) > 1:
+        return w[1] in FILTERS
+    return os.path.basename(w[0]) in FILTERS
+
+
+def rewrite_pipes(cmd, log, alllog, inner=False):
+    """Insert `tee` before trailing filter stages of each top-level pipeline,
+    and of pipelines inside top-level $(...). At top level the filtered result
+    goes straight to the agent (fd $__al_o), followed by a note in the log."""
+    found = scan(cmd)
+    if not found: return cmd
+    # Substitutions first, right to left so earlier positions stay valid.
+    if not inner and found["subs"]:
+        for a, b in sorted(found["subs"], reverse=True):
+            cmd = cmd[:a] + rewrite_pipes(cmd[a:b], log, alllog, inner=True) + cmd[b:]
+        found = scan(cmd)
+        if not found: return cmd
+    pipes, seps = found["pipes"], found["seps"]
+    bounds = [(0, 0)] + seps + [(len(cmd), 0)]
+    out, last = [], 0
+    for (sp, sl), (ep, _) in zip(bounds, bounds[1:]):
+        start, end = sp + sl, ep
+        seg_pipes = [p for p in pipes if start <= p[0] < end]
+        if not seg_pipes: continue
+        cuts = [start] + [p[0] + p[1] for p in seg_pipes]
+        stops = [p[0] for p in seg_pipes] + [end]
+        stages = [cmd[a:b] for a, b in zip(cuts, stops)]
+        w0 = first_words(stages[0])
+        if not w0 or w0[0] in KEYWORDS: continue
+        k = len(stages)
+        while k > 1 and is_filter(stages[k - 1]):
+            k -= 1
+        if k == len(stages): continue                     # no trailing filters
+        infinite = w0[0] in ("yes", "seq") or "/dev/" in stages[0]
+        tee = " __al_cap_np " if infinite else " __al_cap "
+        ppos, plen = seg_pipes[k - 1]
+        filt = " | ".join(s.strip() for s in stages[k:])
+        # rtk used as a filter after our tee: don't tap it a second time.
+        tail = cmd[ppos + plen:end]
+        tail = re.sub(r"(^|\|\&?)(\s*)rtk ", r"\1\2command rtk ", tail)
+        lead = cmd[start:ppos]
+        if inner:
+            seg = f"{lead}{cmd[ppos:ppos + plen]}{tee}|{tail}"
+        else:
+            stripped = lead.lstrip()
+            pad = lead[: len(lead) - len(stripped)]
+            trail_ws = re.search(r"\s*$", tail).group(0)
+            seg = (f"{pad}{{ {stripped}{cmd[ppos:ppos + plen]}{tee}|{tail.rstrip()}; "
+                   f"__al_tapped $? {q(filt[:80])}; }} >&$__al_o{trail_ws}")
+        out.append(cmd[last:start]); out.append(seg); last = end
+    out.append(cmd[last:])
+    return "".join(out)
+
+
+# ---------------------------------------------------------------- wrapper
+WRAPPER = """. {prelude} {id}{dir}; {{ __al_begin
+{cmd}
+__al_close $?; }} > >(__al_tee) 2> >(__al_tee >&2); __al_end $?"""
+
+
+def main():
+    raw = sys.stdin.read()
+    try:
+        r = subprocess.run(["rtk", "hook", "claude"], input=raw, capture_output=True,
+                           text=True, timeout=10)
+        rtk_out = r.stdout
+    except Exception:
+        rtk_out = ""
+    try:
+        sys.stdout.write(wrap(json.loads(raw), rtk_out))
+    except Exception as e:                      # never break the agent's command
+        sys.stderr.write(f"agent-live: {e}\n")
+        sys.stdout.write(rtk_out)
+
+
+def wrap(inp, rtk_out):
+    if inp.get("tool_name") != "Bash" or os.path.exists(os.path.join(LIVE, "disabled")):
+        return rtk_out
+    base = None
+    if rtk_out.strip():
+        try:
+            base = json.loads(rtk_out)
+            base["hookSpecificOutput"]["updatedInput"]["command"]
+        except Exception:
+            base = None
+    if base is None:
+        base = {"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                       "updatedInput": dict(inp.get("tool_input", {}))}}
+    upd = base["hookSpecificOutput"]["updatedInput"]
+    cmd = upd["command"]
+    if "AGENT_LIVE_ID=" in cmd:
+        return rtk_out
+
+    os.makedirs(LIVE, exist_ok=True)
+    os.makedirs(SHIMS, exist_ok=True)
+    alllog = os.path.join(LIVE, "all.log")
+    ti = inp.get("tool_input", {})
+    now = time.strftime("%Y%m%d-%H%M%S")
+    cid = f"{now}-{secrets.token_hex(3)}"
+    log = os.path.join(LIVE, cid + ".log")
+    desc = " ".join((ti.get("description") or "").split())
+    bg = " [background]" if ti.get("run_in_background") else ""
+
+    # Re-reading Claude's own background-task output: one line, no body.
+    if TASK_OUTPUT.search(cmd):
+        m = TASK_OUTPUT.search(cmd).group(0)
+        with open(alllog, "a") as f:
+            f.write(f"\x1b[2m↺ {time.strftime('%T')} agent re-reads task output "
+                    f"{os.path.basename(m)}{' · ' + desc if desc else ''}\x1b[0m\n")
+        return rtk_out
+
+    header = (f"\n\x1b[1;36m━━ {time.strftime('%F %T')} {cid}{bg}"
+              f"{'  · ' + desc if desc else ''}\x1b[0m\n"
+              f"\x1b[2m   {inp.get('cwd', '')}\x1b[0m\n\x1b[1m$ {cmd}\x1b[0m\n")
+    for path in (log, alllog):
+        with open(path, "a") as f:
+            f.write(header)
+
+    # Shims for the programs RTK is about to run.
+    for m in re.finditer(r"(?:^|[;&|(\s])rtk\s+([\w.+-]+)(?:\s+([\w.+-]+))?", cmd):
+        names = [m.group(1)] + ([m.group(2)] if m.group(1) in RTK_WRAPPERS and m.group(2) else [])
+        for name in names:
+            link = os.path.join(SHIMS, name)
+            if not os.path.lexists(link):
+                try: os.symlink("../shim", link)
+                except OSError: pass
+
+    inner = rewrite_redirs(rewrite_pipes(cmd, log, alllog))
+    prelude = os.path.join(HERE, "prelude.zsh").replace(os.path.expanduser("~"), "~", 1)
+    custom_dir = "AGENT_LIVE_DIR" in os.environ
+    upd["command"] = WRAPPER.format(prelude=prelude, id=cid,
+                                    dir=" " + q(LIVE) if custom_dir else "", cmd=inner)
+    housekeeping(alllog)
+    return json.dumps(base)
+
+
+def housekeeping(alllog):
+    cutoff = time.time() - 7 * 86400
+    try:
+        for e in os.scandir(LIVE):
+            if e.name != "all.log" and e.name.endswith(".log") and e.stat().st_mtime < cutoff:
+                os.unlink(e.path)
+        if os.path.getsize(alllog) > 50 * 2**20:
+            os.replace(alllog, alllog + ".1")
+    except OSError:
+        pass
+
+
+if __name__ == "__main__":
+    main()

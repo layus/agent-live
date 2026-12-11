@@ -1,0 +1,22 @@
+#!/usr/bin/env zsh
+# agent-live shim: symlinked under shims/<prog>. When RTK runs <prog>, stream
+# its raw output to the live logs, then hand it to RTK unchanged.
+name=${0:t}
+shims=${0:h:A}                    # the shims/ dir (not the symlink target)
+path=(${path:#$shims})            # drop ourselves from PATH
+real=$(whence -p -- "$name") || { print -u2 "$name: command not found"; exit 127; }
+
+if [[ -z ${AGENT_LIVE_TAP:-} || -z ${AGENT_LIVE_ID:-} ]]; then
+  exec "$real" "$@"
+fi
+unset AGENT_LIVE_TAP              # nested programs are not tapped again
+[[ -n ${AGENT_LIVE_TAPMARK:-} ]] && : >> $AGENT_LIVE_TAPMARK
+
+log=$AGENT_LIVE_LOGDIR/$AGENT_LIVE_ID.log
+all=$AGENT_LIVE_LOGDIR/all.log
+print -r -- $'\e[2m── raw: '"$name ${(j: :)${(q-)@}}"$' ──\e[0m' | tee -a $log >> $all
+# NULs (grep --null etc.) shown as ':' in the log; RTK gets the bytes unchanged.
+{ "$real" "$@" } > >(tee >(tr '\0' ':' | tee -a $log >> $all)) 2> >(tee -a $log $all >&2)
+rc=$?
+print -r -- $'\e[2m── raw end: '"$name exit=$rc"$' ──\e[0m' | tee -a $log >> $all
+exit $rc
