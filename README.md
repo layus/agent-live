@@ -34,13 +34,15 @@ which the rewritten command sources. Each command's block in the log ends with
 `setsid` watchdog notices). Commands that only re-read Claude's background-task
 output are logged as one `↺` line.
 
-Exit codes, `cd`, variables and the agent's view are unchanged; heredocs,
-quoting and `[[ a > b ]]` are handled by a small scanner that leaves a command
-alone when unsure.
+Commands are parsed with [shfmt](https://github.com/mvdan/sh)'s parser
+(`shfmt --to-json`, bash dialect); the hook only inserts or replaces text at
+the byte offsets it reports. Commands shfmt can't parse (zsh-only syntax) are
+left as they are, and only the outer wrapper logs them. Exit codes, `cd`,
+variables and the agent's view are unchanged.
 
 ## Files
 
-- `hook` — the PreToolUse hook (Python 3; calls `rtk hook claude` if RTK is installed).
+- `hook` — the PreToolUse hook (Python 3; needs `shfmt` on PATH; calls `rtk hook claude` if RTK is installed).
 - `prelude.zsh` — helpers sourced by every rewritten command (zsh).
 - `shim` — wrapper that logs the raw output of a program RTK runs; `shims/`
   holds one symlink per program, created on demand (not versioned).
@@ -64,7 +66,7 @@ Kill switch: `touch ~/.local/state/agent-live/disabled` (falls back to plain RTK
 
 - stdout and stderr go through separate `tee`s, so their relative order can
   change slightly, for the agent and in the log.
-- Not captured: redirects inside `( ... )` / `{ ... }` groups, files a program
-  writes itself (`curl -o`, `--log-file`).
+- Not captured: files a program writes itself (`curl -o`, `--log-file`), and
+  rewrites in commands using zsh-only syntax (shfmt parses bash).
 - `rtk ls` runs `ls` twice, so the log shows two raw blocks.
 - Requires zsh as the shell Claude Code runs commands in.
