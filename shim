@@ -1,5 +1,5 @@
 #!/usr/bin/env zsh
-# agent-live shim: symlinked under shims/<prog>. When RTK runs <prog>, stream
+# agent-live shim: symlinked as $AGENT_LIVE_DIR/shims/<prog>. When RTK runs <prog>, stream
 # its raw output to the live logs, then hand it to RTK unchanged.
 name=${0:t}
 shims=${0:h:A}                    # the shims/ dir (not the symlink target)

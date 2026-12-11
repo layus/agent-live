@@ -9,7 +9,7 @@ seeing exactly what it saw before (RTK-filtered, tail-ed, grep-ed...).
 2. Pipelines ending in filters (`cmd | tail -20`) get `tee` inserted before the
    first filter, so the log has what the filter dropped; the filtered result
    goes to the agent only (not duplicated in the log).
-3. `rtk` becomes a shell function that puts shims/ first on PATH, so the raw
+3. `rtk` becomes a shell function that puts $AGENT_LIVE_DIR/shims first on PATH, so the raw
    output of programs RTK runs is logged before RTK filters it. If no shim
    fired, RTK's own output is logged instead, so nothing is lost.
 4. Commands that only re-read Claude's background-task output are not logged.
@@ -19,8 +19,9 @@ Kill switch: touch $AGENT_LIVE_DIR/disabled
 import json, os, re, secrets, shlex, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.realpath(__file__))
-SHIMS = os.path.join(HERE, "shims")
 LIVE = os.environ.get("AGENT_LIVE_DIR", os.path.expanduser("~/.local/state/agent-live"))
+SHIMS = os.path.join(LIVE, "shims")          # writable even when HERE is in /nix/store
+SHIM = os.path.join(HERE, "shim")
 
 FILTERS = {"tail", "head", "grep", "egrep", "fgrep", "rg", "sed", "awk", "gawk",
            "wc", "sort", "uniq", "cut", "less", "more", "tr", "column", "jq", "nl"}
@@ -259,9 +260,14 @@ def wrap(inp, rtk_out):
         names = [m.group(1)] + ([m.group(2)] if m.group(1) in RTK_WRAPPERS and m.group(2) else [])
         for name in names:
             link = os.path.join(SHIMS, name)
-            if not os.path.lexists(link):
-                try: os.symlink("../shim", link)
-                except OSError: pass
+            if os.path.islink(link) and os.readlink(link) == SHIM:
+                continue
+            try:                         # new, or pointing to an older install
+                tmp = f"{link}.{secrets.token_hex(3)}"
+                os.symlink(SHIM, tmp)
+                os.replace(tmp, link)
+            except OSError:
+                pass
 
     inner = rewrite(cmd)
     prelude = os.path.join(HERE, "prelude.zsh").replace(os.path.expanduser("~"), "~", 1)

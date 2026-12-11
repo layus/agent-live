@@ -5,8 +5,8 @@ print, while the agent itself keeps seeing only what it asked for (RTK
 summaries, `| tail -20`, `> build.log; tail -5 build.log`, ...).
 
 ```sh
-agent-live/follow          # in another terminal: the live stream
-agent-live/follow -n 200   # same, with the last 200 lines first
+agent-live-follow          # in another terminal: the live stream
+agent-live-follow -n 200   # same, with the last 200 lines first
 ```
 
 Logs live in `~/.local/state/agent-live/` (`$AGENT_LIVE_DIR`):
@@ -44,21 +44,26 @@ variables and the agent's view are unchanged.
 
 - `hook` — the PreToolUse hook (Python 3; needs `shfmt` on PATH; calls `rtk hook claude` if RTK is installed).
 - `prelude.zsh` — helpers sourced by every rewritten command (zsh).
-- `shim` — wrapper that logs the raw output of a program RTK runs; `shims/`
-  holds one symlink per program, created on demand (not versioned).
-- `follow` — `tail -F` on `all.log`.
+- `shim` — wrapper that logs the raw output of a program RTK runs; the hook
+  links it as `~/.local/state/agent-live/shims/<program>` on demand.
+- `follow` — `tail -F` on `all.log` (installed as `agent-live-follow`).
 - `tests/run-one '<cmd>'` — show the agent view, exit code and log for one command.
 - `tests/regress` — the agent view must be identical with and without the hook.
 
 ## Install
 
-In `~/.claude/settings.json` (or a project's `.claude/settings.local.json`),
-replace `rtk hook claude` with the path to `hook`:
+With Nix, package `hook`, `prelude.zsh` and `shim` together and wrap `hook`
+with `shfmt` on its PATH; this provides `agent-live-hook` and
+`agent-live-follow`. Then, in `~/.claude/settings.json` (or a project's
+`.claude/settings.local.json`), use it instead of `rtk hook claude`:
 
 ```json
 { "hooks": { "PreToolUse": [ { "matcher": "Bash",
-    "hooks": [ { "type": "command", "command": "/home/layus/.claude/agent-live/hook" } ] } ] } }
+    "hooks": [ { "type": "command", "command": "agent-live-hook" } ] } ] } }
 ```
+
+From a checkout, point the hook command at `<checkout>/hook` instead (needs
+`python3` and `shfmt` on PATH).
 
 Kill switch: `touch ~/.local/state/agent-live/disabled` (falls back to plain RTK).
 

@@ -7,7 +7,7 @@ export AGENT_LIVE_ID=$1
 export AGENT_LIVE_LOGDIR=${2:-${AGENT_LIVE_DIR:-$HOME/.local/state/agent-live}}
 __al_log=$AGENT_LIVE_LOGDIR/$AGENT_LIVE_ID.log
 __al_all=$AGENT_LIVE_LOGDIR/all.log
-__al_shims=${${(%):-%x}:A:h}/shims
+__al_shims=$AGENT_LIVE_LOGDIR/shims
 __al_t0=$(date +%s%N)
 __al_done=
 
