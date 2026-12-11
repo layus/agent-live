@@ -227,7 +227,7 @@ def wrap(inp, rtk_out):
                                        "updatedInput": dict(inp.get("tool_input", {}))}}
     upd = base["hookSpecificOutput"]["updatedInput"]
     cmd = upd["command"]
-    if "AGENT_LIVE_ID=" in cmd:
+    if "__al_begin" in cmd:                     # never wrap twice
         return rtk_out
 
     os.makedirs(LIVE, exist_ok=True)
@@ -239,6 +239,15 @@ def wrap(inp, rtk_out):
     log = os.path.join(LIVE, cid + ".log")
     desc = " ".join((ti.get("description") or "").split())
     bg = " [background]" if ti.get("run_in_background") else ""
+
+    # Reading our own logs: wrapping would append to the file being read and
+    # never end (cat all.log, sed ... all.log | ...). Pass it through untouched.
+    if any(p in cmd for p in (LIVE, LIVE.replace(os.path.expanduser("~"), "~", 1),
+                              ".local/state/agent-live", "AGENT_LIVE")):
+        with open(alllog, "a") as f:
+            f.write(f"\x1b[2m⊘ {time.strftime('%T')} not logged: command reads "
+                    f"agent-live's own logs{' · ' + desc if desc else ''}\x1b[0m\n")
+        return rtk_out
 
     # Re-reading Claude's own background-task output: one line, no body.
     if TASK_OUTPUT.search(cmd):

@@ -2,9 +2,10 @@
 # Regression suite: each command is run through the hook; what the agent sees
 # must be exactly what it would have seen without the hook.
 here=${0:A:h}
+command -v shfmt >/dev/null || { print -u2 "tests need shfmt on PATH (try: nix shell nixpkgs#shfmt -c tests/regress)"; exit 2; }
 export AGENT_LIVE_DIR=$(mktemp -d)
-trap 'rm -rf $AGENT_LIVE_DIR' EXIT
-tmp=$AGENT_LIVE_DIR
+trap 'rm -rf $AGENT_LIVE_DIR $tmp' EXIT
+tmp=$(mktemp -d)
 fail=0
 
 check() {   # check <command> <expected agent output, lines joined by |>
@@ -56,4 +57,9 @@ check 'echo "é ü — ✓ x" | tr a-z A-Z'                        'é ü — �
 check '! seq 100 | grep -q 7; echo st=$?'                    'st=1|'
 check 'seq 3 | tail -1 & wait'                               '3|'
 check 'arr=(a b); echo ${(j:-:)arr}'                         'a-b|'
+
+# Reading our own log must not loop (the hook leaves such commands alone).
+if timeout 10 $here/run-one 'cat $AGENT_LIVE_DIR/all.log | tail -1' >/dev/null; then
+  print -r -- "ok    reading all.log terminates"
+else print -r -- "FAIL  reading all.log does not terminate"; fail=1; fi
 exit $fail

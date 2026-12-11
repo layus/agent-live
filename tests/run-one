@@ -4,7 +4,8 @@ export AGENT_LIVE_DIR=${AGENT_LIVE_DIR:-${TMPDIR:-/tmp}/agent-live-test}; mkdir 
 J=$(jq -n --arg c "$1" '{hook_event_name:"PreToolUse",tool_name:"Bash",cwd:"/x",tool_input:{command:$c,description:"test"}}')
 before=$(wc -c < $AGENT_LIVE_DIR/all.log 2>/dev/null || echo 0)
 out=$(printf '%s' "$J" | ${0:A:h:h}/hook)
-cmd=$(printf '%s' "$out" | jq -r .hookSpecificOutput.updatedInput.command)
+cmd=$(printf '%s' "$out" | jq -r '.hookSpecificOutput.updatedInput.command // empty' 2>/dev/null)
+[[ -n $cmd ]] || cmd=$1           # no rewrite: Claude Code runs the original command
 print -r -- "################ $1"
 timeout 20 zsh -c "$cmd" > $AGENT_LIVE_DIR/.agent 2>&1; rc=$?
 print -r -- "--- agent (exit=$rc):"; cat $AGENT_LIVE_DIR/.agent

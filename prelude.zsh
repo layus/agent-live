@@ -11,14 +11,24 @@ __al_shims=$AGENT_LIVE_LOGDIR/shims
 __al_t0=$(date +%s%N)
 __al_done=
 
-# Watchdog in its own session: if this shell dies without writing its footer
-# (interrupt, SIGKILL), write an "interrupted" footer for it.
+# Watchdog in its own session, polling every second:
+# - if this command's log passes 1 GB (runaway output, or a command reading
+#   the log it is logged to), empty it and all.log: that also ends such a loop,
+#   since the reader finds itself past the end of the file;
+# - if this shell dies without writing its footer (interrupt, SIGKILL), write
+#   an "interrupted" footer for it.
 setsid -f sh -c '
-  while kill -0 "$1" 2>/dev/null; do sleep 1; done
+  while kill -0 "$1" 2>/dev/null; do
+    sleep 1
+    if [ "$(stat -c %s "$2" 2>/dev/null || echo 0)" -gt "$5" ]; then
+      : > "$2"; : > "$3"
+      printf "\033[1;31m[agent-live: log passed %s bytes, emptied it and all.log]\033[0m\n" "$5" | tee -a "$2" >> "$3"
+    fi
+  done
   if [ -e "$2.done" ]; then rm -f "$2.done"; exit; fi
   s=$(( ($(date +%s%N) - $4) / 1000000000 ))
   printf "\033[1;31m└─ interrupted: shell killed after %ss\033[0m\n" "$s" | tee -a "$2" >> "$3"
-' _ $$ "$__al_log" "$__al_all" "$__al_t0" </dev/null >/dev/null 2>&1
+' _ $$ "$__al_log" "$__al_all" "$__al_t0" "${AGENT_LIVE_MAX_LOG:-1073741824}" </dev/null >/dev/null 2>&1
 
 __al_note() { printf '\e[2m%s\e[0m\n' "$1" | tee -a "$__al_log" >> "$__al_all"; }
 

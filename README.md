@@ -48,7 +48,8 @@ variables and the agent's view are unchanged.
   links it as `~/.local/state/agent-live/shims/<program>` on demand.
 - `follow` — `tail -F` on `all.log` (installed as `agent-live-follow`).
 - `tests/run-one '<cmd>'` — show the agent view, exit code and log for one command.
-- `tests/regress` — the agent view must be identical with and without the hook.
+- `tests/regress` — the agent view must be identical with and without the hook
+  (needs `shfmt` on PATH: `nix shell nixpkgs#shfmt -c tests/regress`).
 
 ## Install
 
@@ -66,6 +67,11 @@ From a checkout, point the hook command at `<checkout>/hook` instead (needs
 `python3` and `shfmt` on PATH).
 
 Kill switch: `touch ~/.local/state/agent-live/disabled` (falls back to plain RTK).
+
+Commands that mention the log folder are not wrapped (logging them would
+append to the file they read). As a backstop, if one command's log passes
+`$AGENT_LIVE_MAX_LOG` bytes (default 1 GB), its watchdog empties that log and
+`all.log`, which also ends such a read loop.
 
 ## Known limits
 
